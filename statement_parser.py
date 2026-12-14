@@ -161,6 +161,9 @@ def _parse_minimum(lines, rule):
 def _text_layer_lines(pdf_path):
     """把文字層的 word 依 y 座標組成行。"""
     doc = fitz.open(pdf_path)
+    if len(doc) == 0:
+        doc.close()
+        raise ValueError('PDF 沒有任何頁面。')
     words = doc[0].get_text("words")
     doc.close()
 
@@ -197,8 +200,19 @@ def _parse_dbs(lines):
 
 def _render_page1(pdf_path, dpi):
     doc = fitz.open(pdf_path)
-    pix = doc[0].get_pixmap(dpi=dpi)
-    doc.close()
+    if len(doc) == 0:
+        doc.close()
+        raise ValueError('PDF 沒有任何頁面。')
+    try:
+        # 先以頁面尺寸估算像素總數，超過上限直接拒絕，避免惡意大頁面耗盡記憶體
+        rect = doc[0].rect
+        est_pixels = (rect.width / 72 * dpi) * (rect.height / 72 * dpi)
+        if est_pixels > getattr(config, 'MAX_RENDER_PIXELS', 30_000_000):
+            raise ValueError(
+                f'PDF 頁面尺寸異常（估算 {est_pixels:.0f} 像素），拒絕渲染。')
+        pix = doc[0].get_pixmap(dpi=dpi)
+    finally:
+        doc.close()
     return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
 
 

@@ -23,7 +23,24 @@ SCOPES = [
     'https://www.googleapis.com/auth/spreadsheets',
 ]
 
-SECRETS_DIR = (os.environ.get('CREDIT_CARD_SECRETS_DIR')
+def _env_override_allowed():
+    """是否允許用環境變數覆寫路徑/Tesseract。
+
+    排程（無人值守）執行時，任何使用者層級環境變數都可能被預先植入；
+    因此覆寫必須額外顯式設定 CREDIT_CARD_ALLOW_ENV_OVERRIDES=1 才生效，
+    預設一律忽略，改用本目錄下的預設路徑。
+    """
+    return os.environ.get('CREDIT_CARD_ALLOW_ENV_OVERRIDES') == '1'
+
+
+def _env_path(name):
+    """回傳允許覆寫時的環境變數路徑，否則 None。"""
+    if not _env_override_allowed():
+        return None
+    return os.environ.get(name) or None
+
+
+SECRETS_DIR = (_env_path('CREDIT_CARD_SECRETS_DIR')
                or os.path.join(BASE_DIR, 'secrets'))
 CREDENTIALS_FILE = os.path.join(SECRETS_DIR, 'credentials.json')
 TOKEN_FILE = os.path.join(SECRETS_DIR, 'token.json')
@@ -32,7 +49,7 @@ SERVICE_ACCOUNT_FILE = os.path.join(SECRETS_DIR, 'service_account.json')
 # --------------------------------------------------------------------------
 # 銀行清單
 # --------------------------------------------------------------------------
-BANKS_FILE = (os.environ.get('CREDIT_CARD_BANKS_FILE')
+BANKS_FILE = (_env_path('CREDIT_CARD_BANKS_FILE')
               or os.path.join(BASE_DIR, 'banks.json'))
 
 # Windows 認證管理員的服務名稱（信用卡帳單 PDF 密碼存在這裡）
@@ -94,13 +111,42 @@ LOG_RETENTION_DAYS = 120
 SENSITIVE_EXTENSIONS = ('.pdf', '.png', '.jpg', '.jpeg', '.txt', '.pickle')
 
 # --------------------------------------------------------------------------
+# 未信任輸入的資源上限（郵件附件/PDF 來自外部）
+# --------------------------------------------------------------------------
+# 單一帳單附件最大位元組數，超過直接拒絕下載
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+# PDF 渲染像素總數上限（寬 × 高），超過拒絕渲染，避免記憶體耗盡
+MAX_RENDER_PIXELS = 30_000_000
+
+# MIME parts 遞迴深度上限，避免異常巢狀結構把解析器卡在無限遞迴
+MAX_MIME_DEPTH = 20
+
+# --------------------------------------------------------------------------
 # OCR 執行檔
 # --------------------------------------------------------------------------
+def _is_trusted_tesseract(path):
+    """TESSERACT_CMD 必須是 Program Files 下、實際存在的 tesseract 執行檔。"""
+    if not path or not os.path.isabs(path):
+        return False
+    if os.path.basename(path).lower() not in ('tesseract.exe', 'tesseract'):
+        return False
+    if not os.path.exists(path):
+        return False
+    normalized = os.path.normpath(path).lower()
+    roots = [os.environ.get('ProgramFiles', r'C:\Program Files'),
+             os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')]
+    return any(normalized.startswith(os.path.normpath(r).lower() + os.sep)
+               for r in roots if r)
+
+
 def _detect_tesseract():
-    """找 tesseract；可用環境變數 TESSERACT_CMD 覆寫。"""
-    env = os.environ.get('TESSERACT_CMD')
+    """找 tesseract；僅在允許覆寫且路徑可信時採用 TESSERACT_CMD。"""
+    env = _env_path('TESSERACT_CMD')
     if env:
-        return env
+        if _is_trusted_tesseract(env):
+            return env
+        print(f'警告：忽略不可信的 TESSERACT_CMD 設定：{env}')
 
     candidates = [
         r'C:\Program Files\Tesseract-OCR\tesseract.exe',

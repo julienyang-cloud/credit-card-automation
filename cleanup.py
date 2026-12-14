@@ -4,8 +4,9 @@
    信用卡帳單處理完、資料已寫入 Google Sheet 之後，把下載的 PDF、
    轉出的圖片、OCR 文字檔（可能含姓名、卡號、金額）全部刪除，
    避免個資留在本機。
-   - 若某家銀行標記 need review / no detect，可用 keep_prefixes 保留該家的除錯檔
-     （例如 'ctbc' 會保留 ctbc_page_0.txt、ctbc_page_0.png）。
+   - 若某家銀行標記 need review / no detect，可用 keep_prefixes 保留該家的「除錯檔」
+     （僅 <銀行>_page_0.txt、<銀行>_page_0.png、<銀行>_body.txt；原始帳單 PDF
+     即使檔名以銀行代號開頭也不保留，一律刪除）。
    - 即使標記為保留，超過 DEBUG_RETENTION_DAYS（預設 60 天）的除錯檔一律強制清理。
 
 2. 日誌清理：
@@ -24,9 +25,18 @@ import config
 _LOG_FILENAME_RE = re.compile(r'^run_(\d{8})_(\d{6})\.log$')
 
 
+# 唯一可被保留的除錯檔後綴（<銀行代號>_page_0.txt 等），原始 PDF 不在此列
+_DEBUG_SUFFIXES = ('_page_0.txt', '_page_0.png', '_body.txt')
+
+
 def _is_kept(name, keep_prefixes):
+    """僅當檔名為「銀行代號 + 除錯檔後綴」時才視為可保留的除錯檔。"""
     lowered = name.lower()
-    return any(lowered.startswith(prefix.lower()) for prefix in keep_prefixes)
+    for prefix in keep_prefixes:
+        head = prefix.lower()
+        if lowered.startswith(head) and lowered[len(head):] in _DEBUG_SUFFIXES:
+            return True
+    return False
 
 
 def _file_age_days(path):

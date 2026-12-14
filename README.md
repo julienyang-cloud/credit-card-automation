@@ -219,6 +219,11 @@ Set-ScheduledTask -TaskName "CreditCard_Monthly" -Settings $settings
 - PDF 密碼存在系統 keyring，不寫入檔案、不寫入 log。
 - 附件檔名會過濾路徑字元，避免寫到 `downloads\` 之外。
 - 授權 token 以 JSON 儲存，不使用 `pickle`（避免反序列化風險）。
+- 信件採用前會驗證寄件者：From 地址必須與設定完全一致，且 DKIM/SPF/DMARC 不得全數失敗，偽冒信件不會被處理。
+- 附件有大小上限（20 MB）與 PDF 格式檢查；異常的超大頁面 PDF 會拒絕渲染。
+- 環境變數覆寫路徑/Tesseract 預設停用，必須額外設定 `CREDIT_CARD_ALLOW_ENV_OVERRIDES=1`（且 Tesseract 須位於 Program Files）才生效，避免排程被環境變數植入劫持。
+- 寫入試算表時金額強制轉為數字，公式字首字串會被跳脫，避免公式注入。
+- 除錯檔保留僅限 `page_0.txt/png`、`body.txt`，原始帳單 PDF 不會被保留。
 - 執行完自動刪除 PDF、圖片、OCR 文字檔；保留的除錯檔（如 `page_0.txt`、`page_0.png`）超過 60 天自動強制清理。
 - 歷史執行日誌（`logs\run_*.log`）加入輪替機制，僅保留最近 120 天，避免財務紀錄無限期留存。
 

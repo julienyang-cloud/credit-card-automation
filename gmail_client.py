@@ -1,4 +1,5 @@
 import base64
+import email.utils
 import os
 import re
 import sys
@@ -70,11 +71,13 @@ def get_gmail_service():
     _save_credentials(creds)
     return build('gmail', 'v1', credentials=creds)
 
-def get_all_attachments(parts, attachments):
+def get_all_attachments(parts, attachments, _depth=0):
     """遞迴收集 PDF 附件（副檔名不分大小寫，例如 .PDF）。"""
+    if _depth > getattr(config, 'MAX_MIME_DEPTH', 20):
+        return
     for part in parts:
         if 'parts' in part:
-            get_all_attachments(part['parts'], attachments)
+            get_all_attachments(part['parts'], attachments, _depth + 1)
         elif part.get('filename') and part['filename'].lower().endswith('.pdf'):
             attachments.append(part)
 
@@ -162,12 +165,14 @@ def _get_part_data(service, message_id, part):
     return ''
 
 
-def _collect_parts(payload, mime_type, found):
+def _collect_parts(payload, mime_type, found, _depth=0):
     """遞迴收集指定 mimeType 的所有 part。"""
+    if _depth > getattr(config, 'MAX_MIME_DEPTH', 20):
+        return found
     if payload.get('mimeType') == mime_type:
         found.append(payload)
     for child in payload.get('parts', []) or []:
-        _collect_parts(child, mime_type, found)
+        _collect_parts(child, mime_type, found, _depth + 1)
     return found
 
 
@@ -209,6 +214,58 @@ def _safe_filename(filename, fallback='statement.pdf'):
     return name[:120] or fallback
 
 
+def _header_value(payload, name):
+    """取得第一個同名標頭（不分大小寫），沒有回傳 ''。"""
+    for header in payload.get('headers', []) or []:
+        if str(header.get('name', '')).lower() == name.lower():
+            return str(header.get('value', ''))
+    return ''
+
+
+def _sender_matches(payload, expected_sender):
+    """From 標頭的地址必須與設定寄件者完全相同（忽略顯示名稱與大小寫）。"""
+    addresses = [addr.strip().lower()
+                 for _name, addr in email.utils.getaddresses(
+                     [_header_value(payload, 'From')]) if addr]
+    return expected_sender.strip().lower() in addresses
+
+
+# 傳輸層驗證通過的 token（dkim=pass / spf=pass / dmarc=pass）
+_TRANSPORT_PASS = re.compile(r'\b(?:dkim|spf|dmarc)=pass\b', re.IGNORECASE)
+_TRANSPORT_ANY = re.compile(r'\b(?:dkim|spf|dmarc)=(?:pass|fail|neutral|softfail|none|temperror|permerror)\b',
+                            re.IGNORECASE)
+
+
+def _transport_authenticated(payload):
+    """依 Authentication-Results 判断傳輸層驗證結果。
+
+    回傳 True（任一 pass）/ False（有結果但無一 pass）/ None（標頭不存在，無法判斷）。
+    """
+    header = _header_value(payload, 'Authentication-Results')
+    if not header:
+        return None
+    if _TRANSPORT_PASS.search(header):
+        return True
+    return False if _TRANSPORT_ANY.search(header) else None
+
+
+def _is_verified_statement(msg, expected_sender):
+    """信件通過寄件者驗證才採用：From 精確匹配，且傳輸層驗證未全軍覆沒。
+
+    Authentication-Results 不存在時僅以 From 精確匹配把關並記錄警告，
+    避免誤殺 Gmail 未附此標頭的正常銀行信件；但顯示名稱偽冒一律不過。
+    """
+    payload = msg.get('payload', {}) or {}
+    if not _sender_matches(payload, expected_sender):
+        return False
+    transport = _transport_authenticated(payload)
+    if transport is False:
+        return False
+    if transport is None:
+        print(f'警告：信件無 Authentication-Results 標頭，僅以 From 精確匹配採用（{expected_sender}）。')
+    return True
+
+
 def download_latest_statement(service, bank_name):
     """回傳 dict：found（有無信件）、pdf_path（無附件時為 None）、body（郵件內文）。"""
     start_date = config.STATEMENT_START
@@ -233,22 +290,56 @@ def download_latest_statement(service, bank_name):
     if not messages:
         return {'found': False, 'pdf_path': None, 'body': ''}
 
-    msg = service.users().messages().get(userId='me', id=messages[0]['id'], format='full').execute()
-    
+    # 依寄達時間由新到舊逐封驗證，取第一封通過寄件者驗證的信件；
+    # 搜尋結果的排序不保證，偽冒信（顯示名稱仿冒、DKIM/SPF 全失敗）一律略過。
+    def _internal_date(item):
+        try:
+            return int(item.get('internalDate') or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    msg = None
+    rejected = 0
+    for candidate in sorted(messages, key=_internal_date, reverse=True)[:10]:
+        fetched = service.users().messages().get(
+            userId='me', id=candidate['id'], format='full').execute()
+        if _is_verified_statement(fetched, sender):
+            msg = fetched
+            selected_id = candidate['id']
+            break
+        rejected += 1
+        print(f"[{bank_name}] 略過未通過寄件者驗證的信件 id={candidate['id']}")
+    if msg is None:
+        print(f"[{bank_name}] 區間內 {len(messages)} 封信皆未通過寄件者驗證，拒絕採用。")
+        return {'found': False, 'pdf_path': None, 'body': ''}
+
     # 獲取郵件內文（沒有 text/plain 時會自動改用 HTML）
-    body = get_email_body(msg['payload'], service=service, message_id=messages[0]['id'])
-    
+    body = get_email_body(msg['payload'], service=service, message_id=selected_id)
+
     attachments = []
     if 'parts' in msg['payload']:
         get_all_attachments(msg['payload']['parts'], attachments)
-    
+
     best_attachment = choose_statement(attachments)
     if best_attachment is None:
         return {'found': True, 'pdf_path': None, 'body': body}
 
+    # 附件大小與格式檢查：標示大小已超限、或下載內容非 PDF，一律拒絕落地
+    max_bytes = getattr(config, 'MAX_ATTACHMENT_BYTES', 20 * 1024 * 1024)
+    declared_size = int(best_attachment.get('body', {}).get('size', 0) or 0)
+    if declared_size > max_bytes:
+        print(f"[{bank_name}] 附件標示大小 {declared_size} 超過上限 {max_bytes}，拒絕下載。")
+        return {'found': True, 'pdf_path': None, 'body': body}
+
     att_id = best_attachment['body']['attachmentId']
-    file_data = service.users().messages().attachments().get(userId='me', messageId=messages[0]['id'], id=att_id).execute()
+    file_data = service.users().messages().attachments().get(userId='me', messageId=selected_id, id=att_id).execute()
     data = base64.urlsafe_b64decode(file_data['data'])
+    if len(data) > max_bytes:
+        print(f"[{bank_name}] 附件實際大小 {len(data)} 超過上限 {max_bytes}，拒絕儲存。")
+        return {'found': True, 'pdf_path': None, 'body': body}
+    if b'%PDF-' not in data[:1024]:
+        print(f"[{bank_name}] 附件內容不是 PDF（缺少 %PDF- 標頭），拒絕儲存。")
+        return {'found': True, 'pdf_path': None, 'body': body}
 
     safe_name = _safe_filename(best_attachment['filename'])
     file_path = os.path.join(config.DOWNLOAD_DIR, safe_name)

@@ -16,6 +16,29 @@ import config
 COLUMN_BY_MONTH = {10: 3, 11: 4, 12: 5}
 
 
+# Google Sheets 公式注入字首（USER_ENTERED 模式下會被當公式執行）
+_FORMULA_PREFIXES = ('=', '+', '-', '@', '|', '%')
+
+
+def _safe_cell_value(value):
+    """寫入端防線：字串若以公式字首開頭（忽略前導空白/控制字元），加 ' 前綴中性化。"""
+    if isinstance(value, str):
+        stripped = value.lstrip(' \t\r\n')
+        if stripped[:1] in _FORMULA_PREFIXES:
+            return "'" + value
+    return value
+
+
+def _coerce_amount(amount):
+    """金額強制轉 int；非純數字（含公式字串）回傳 None，呼叫端應拒絕寫入。"""
+    if amount is None:
+        return None
+    text = str(amount).replace(',', '').strip()
+    if re.fullmatch(r'-?\d+', text):
+        return int(text)
+    return None
+
+
 def _open_sheet():
     """開啟試算表的第一個工作表。"""
     if not config.SPREADSHEET_NAME:
@@ -120,9 +143,9 @@ def write_marker(bank_code, marker, due_date=None):
             return False
 
         if due_date and due_date != '未識別':
-            sheet.update_cell(row, 2, _normalize_date(due_date))
+            sheet.update_cell(row, 2, _safe_cell_value(_normalize_date(due_date)))
 
-        sheet.update_cell(row, col, marker)
+        sheet.update_cell(row, col, _safe_cell_value(marker))
 
         print(f"[{bank_code}] 已標記「{marker}」於 {rowcol_to_a1(row, col)}")
         return True
@@ -150,13 +173,18 @@ def update_bill_to_sheet(due_date, amount, bank_code):
             print(f"[{bank_code}] 無法對應金額欄（月份 {month}），未寫入。")
             return False
 
-        due_date_text = _normalize_date(due_date)
+        amount_value = _coerce_amount(amount)
+        if amount_value is None:
+            print(f"[{bank_code}] 金額格式不合法（{amount!r}），拒絕寫入。")
+            return False
+
+        due_date_text = _safe_cell_value(_normalize_date(due_date))
 
         sheet.update_cell(row, 2, due_date_text)
-        sheet.update_cell(row, col, amount)
+        sheet.update_cell(row, col, amount_value)
 
         print(f"[{bank_code}] 帳單月份 {month} 月 -> "
-              f"{rowcol_to_a1(row, col)}，金額 {amount}，"
+              f"{rowcol_to_a1(row, col)}，金額 {amount_value}，"
               f"繳款截止日 {due_date_text}")
         return True
     except Exception as e:
